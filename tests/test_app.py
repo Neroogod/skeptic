@@ -24,4 +24,4 @@ def test_replay_offers_the_committed_runs_and_renders_a_demo_trace():
     demo = next(o for o in run.options if o.startswith("results/demo"))
     run.select(demo).run()
     assert not at.exception, at.exception
-    assert any(m.label == "Verdict" for m in at.metric)
+    assert any("sk-verdict" in m.value for m in at.markdown)             # the answer card was drawn

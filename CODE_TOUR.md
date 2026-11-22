@@ -38,7 +38,13 @@ appended to `ctx.calls` with an id (`c1`, `c2`, ...) that later claims must cite
 - `skeptic/physics/qc.py:34` `stuck_channel` (judged by rig activity), `qc.py:100` `clock_offset_activity`, and the
   other data checks.
 
-## 4. Benchmark
+## 4. Demo app
+
+- `app.py`: layout only (sidebar, question, live run, replay). Results persist in `st.session_state`.
+- `skeptic/ui.py`: pure functions from a trace to HTML (answer card, timeline, gates, critic, hypotheses). Every
+  string is escaped, because tool output can contain document text (`tests/test_ui.py`).
+
+## 5. Benchmark
 
 | Step | Where |
 |---|---|
@@ -49,7 +55,7 @@ appended to `ctx.calls` with an id (`c1`, `c2`, ...) that later claims must cite
 | Score against the key | `skeptic/bench/score.py:21` `score` |
 | Paired statistics | `skeptic/bench/report.py:68` `paired` |
 
-## 5. Questions a reviewer is likely to ask
+## 6. Questions a reviewer is likely to ask
 
 - **Why no LangChain?** The loop is about 70 lines (`harness.run`); writing it by hand keeps every gate visible
   and testable (`tests/test_harness.py` drives it with a scripted model, no API key).

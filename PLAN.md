@@ -179,7 +179,7 @@ The author's PETE 7103 pipeline gained a physics-based error control (P8) and a 
   keeps a visible decision and the finished objections; the critic prompt asks for at most 3 objections.
 
 Verification (no LLM runs):
-- 51 public and 7 private tests pass (58 in total), including a fresh-clone install with a FORGE-only export.
+- 55 public and 7 private tests pass (62 in total), including a fresh-clone install with a FORGE-only export.
 - All 3 "answer" windows of the test set's identify slice pass the check, and all 4 "abstain" windows
   get a concrete reason: shallow (bit below about 6,853 ft needed), or readings no friction explains
   (27 Dec logging trip lighter than the frictionless string, as PETE P8 found; 22 Dec trip out needing

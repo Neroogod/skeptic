@@ -1,0 +1,14 @@
+# Dark theme matching the slide deck (LSU purple and gold). Read when `streamlit run app.py` starts here.
+[theme]
+base = "dark"
+primaryColor = "#FDD023"
+backgroundColor = "#120B20"
+secondaryBackgroundColor = "#1D1233"
+textColor = "#F3EEFB"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

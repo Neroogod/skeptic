@@ -16,12 +16,12 @@ CSC 7700 individual project (LSU, Fall 2026). The physics (soft-string torque an
 | `skeptic/physics/` | Soft-string hook-load model with trip-clustered sandwich CIs, identifiability with the measurement that would settle it, a physics data check (readings no friction factor can explain), hydraulics, unit reading, and data-QC checks |
 | `skeptic/agent/` | Tool registry, hypothesis ledger, injection guard, number verifier, hand-written control loop, prompts, OpenRouter client |
 | `skeptic/bench/` | Fault injector, benchmark builder with oracle validation, deterministic scorer, fixed-pipeline baseline, runner |
-| `app.py` | Streamlit demo, with live runs, a sabotage menu and trace replay |
+| `app.py`, `skeptic/ui.py` | Streamlit demo (live runs, a sabotage menu, trace replay); `ui.py` draws the answer card, the step timeline, gate rejections, the critic's review and the hypotheses as escaped HTML |
 | `scripts/export_tnd.py` | One-off export of torque-and-drag inputs from the PETE pipeline |
 | `results/` | The held-out test-set runs (`test_set/`, FORGE only, gzipped traces), two live demo traces (`demo/`), and the physics-check outcomes on the friction windows |
 | `slides/` | The final deck (`Skeptic_CSC7700_Oghale.pptx` / `.pdf`), built by `build_figures.py` and `build_slides.py` from `results/` |
 | `CODE_TOUR.md` | How one question moves through the code, with file and line references |
-| `tests/` | 51 tests (evidence, physics, harness, benchmark, UI); 7 more LSU tests stay local in `tests/private/` |
+| `tests/` | 55 tests (evidence, physics, harness, benchmark, UI); 7 more LSU tests stay local in `tests/private/` |
 
 ## Setup
 
