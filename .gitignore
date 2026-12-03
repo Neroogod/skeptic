@@ -12,3 +12,6 @@ skeptic/private/
 tests/private/
 .DS_Store
 ~$*
+# PETE 7103 files (contain LSU results): never in this repo
+slides/PETE*
+*PETE7103*
