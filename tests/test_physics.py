@@ -9,7 +9,10 @@ import pytest
 from skeptic import config
 from skeptic.physics import hydraulics as hy, qc, tnd, units
 
-has_tnd = lambda w: (config.CACHE / f"tnd_{w}.pkl").exists()
+
+def has_tnd(w):
+    return (config.CACHE / f"tnd_{w}.pkl").exists()
+
 
 
 # ---------------------------------------------------------------- soft string
@@ -36,9 +39,9 @@ def test_inclined_straight_hole_matches_incline_formula():
     L, wL = np.full((2, 50), 20.0), np.full((2, 50), 20.0 * 25.0)
     F = tnd.softstring(L, wL, np.full((2, 50), 0.3), np.array([1.0, -1.0]), geo)
     W = 1000 * 25.0
-    I = math.radians(60)
-    assert F[0] == pytest.approx(W * (math.cos(I) + 0.3 * math.sin(I)), rel=1e-6)
-    assert F[1] == pytest.approx(W * (math.cos(I) - 0.3 * math.sin(I)), rel=1e-6)
+    inc = math.radians(60)
+    assert F[0] == pytest.approx(W * (math.cos(inc) + 0.3 * math.sin(inc)), rel=1e-6)
+    assert F[1] == pytest.approx(W * (math.cos(inc) - 0.3 * math.sin(inc)), rel=1e-6)
 
 
 # ----------------------------------------------------------------- hydraulics

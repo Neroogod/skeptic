@@ -2,10 +2,17 @@
 The same functions serve the LLM agent, the fixed-pipeline baseline and the tests, so
 all configurations see identical evidence.
 
+`ws` (workspace) is the well's evidence, loaded by skeptic.evidence.workspace: the well name
+(ws.well), report facts (ws.facts), report text (ws.text), rig logs (ws.edr) and surveys (ws.meta).
+
 Rules (enforced in call()):
   * arguments are validated against the schema before the function runs
   * any exception becomes {"error": "..."} returned to the model as text (it can retry)
-  * outputs are truncated to a token budget so one call cannot flood the context
+  * outputs are truncated to a size budget so one call cannot flood the context
+
+How a tool is declared:
+    @tool("pump_output", "what the model reads about it", dict(spm=number_arg("strokes per minute"), ...), ["spm"])
+    def pump_output(ws, spm, ...): ...   ->  returns a dict
 """
 import json
 import re
@@ -17,33 +24,43 @@ import pandas as pd
 from ..evidence.store import QUANTITIES
 from ..physics import hydraulics as hy, qc, tnd, units
 
-MAX_CHARS = 4000
-TOOLS = {}
+MAX_CHARS = 4000            # longest tool result the model sees, in characters
+TOOLS = {}                  # tool name -> dict(fn=the Python function, schema=its JSON schema)
 
 
 def tool(name, description, params, required=()):
-    """Register f under `name` with a JSON-schema for its arguments."""
-    def wrap(f):
-        TOOLS[name] = dict(fn=f, schema=dict(type="function", function=dict(
+    """Decorator: register the function under `name`, with a JSON schema for its arguments
+    (the OpenAI function-calling format the model receives)."""
+    def register(function):
+        TOOLS[name] = dict(fn=function, schema=dict(type="function", function=dict(
             name=name, description=description,
             parameters=dict(type="object", properties=params, required=list(required)))))
-        return f
-    return wrap
+        return function
+    return register
 
 
-# JSON-schema helpers for tool arguments: S = string, N = number, I = integer
-S = lambda d: dict(type="string", description=d)
-N = lambda d: dict(type="number", description=d)
-I = lambda d: dict(type="integer", description=d)
+# JSON-schema helpers for tool arguments: each returns the schema of one argument with its description.
+def string_arg(description):
+    return dict(type="string", description=description)
+
+
+def number_arg(description):
+    return dict(type="number", description=description)
+
+
+def integer_arg(description):
+    return dict(type="integer", description=description)
+
+
 TIME = "ISO time, e.g. 2020-12-14 06:00"
 
 
-def _clean(x):
-    """Make tool output JSON-friendly (numpy, Timestamps, NaN)."""
+def _json_safe(x):
+    """Make tool output JSON-friendly (numpy numbers, Timestamps, NaN), rounded to 4 decimals."""
     if isinstance(x, dict):
-        return {str(k): _clean(v) for k, v in x.items()}
+        return {str(k): _json_safe(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
-        return [_clean(v) for v in x]
+        return [_json_safe(v) for v in x]
     if isinstance(x, (np.floating, float)):
         return None if not np.isfinite(x) else round(float(x), 4)
     if isinstance(x, np.integer):
@@ -60,46 +77,52 @@ def validate(name, args):
     right types and enum values. Raises ValueError with a message the model can act on."""
     if name not in TOOLS:
         raise ValueError(f"unknown tool {name!r}; available: {sorted(TOOLS)}")
-    p = TOOLS[name]["schema"]["function"]["parameters"]
-    missing = [r for r in p["required"] if r not in args or args[r] in (None, "")]
+    schema = TOOLS[name]["schema"]["function"]["parameters"]
+    allowed = schema["properties"]                 # argument name -> its type, description, enum
+    missing = [r for r in schema["required"] if r not in args or args[r] in (None, "")]
     if missing:
         raise ValueError(f"missing required argument(s) {missing}")
-    extra = [k for k in args if k not in p["properties"]]
+    extra = [arg for arg in args if arg not in allowed]
     if extra:
-        raise ValueError(f"unknown argument(s) {extra}; allowed: {sorted(p['properties'])}")
-    for k, v in args.items():
-        t = p["properties"][k].get("type")
-        if v is None:
+        raise ValueError(f"unknown argument(s) {extra}; allowed: {sorted(allowed)}")
+    for arg, value in args.items():
+        expected = allowed[arg].get("type")
+        if value is None:
             continue
-        if t == "number" and not isinstance(v, (int, float)):
-            raise ValueError(f"{k} must be a number, got {v!r}")
-        if t == "integer" and not isinstance(v, int):
-            raise ValueError(f"{k} must be an integer, got {v!r}")
-        if t == "string" and not isinstance(v, str):
-            raise ValueError(f"{k} must be a string, got {v!r}")
-        if "enum" in p["properties"][k] and v not in p["properties"][k]["enum"]:
-            raise ValueError(f"{k} must be one of {p['properties'][k]['enum']}, got {v!r}")
+        if expected == "number" and not isinstance(value, (int, float)):
+            raise ValueError(f"{arg} must be a number, got {value!r}")
+        if expected == "integer" and not isinstance(value, int):
+            raise ValueError(f"{arg} must be an integer, got {value!r}")
+        if expected == "string" and not isinstance(value, str):
+            raise ValueError(f"{arg} must be a string, got {value!r}")
+        if "enum" in allowed[arg] and value not in allowed[arg]["enum"]:
+            raise ValueError(f"{arg} must be one of {allowed[arg]['enum']}, got {value!r}")
 
 
-def call(ws, name, args, ctx=None):
-    """Run one tool. Never raises: errors come back as {'error': ...}."""
+def call(ws, name, args, context=None):
+    """Run one tool. Never raises: errors come back as {'error': ...}, which the model reads and
+    can correct. Returns (result dict, result as JSON text capped at MAX_CHARS)."""
     try:
         args = {k: v for k, v in (args or {}).items() if v is not None}
         validate(name, args)
-        f = TOOLS[name]["fn"]
-        out = f(ws, ctx, **args) if getattr(f, "needs_ctx", False) else f(ws, **args)
-        out = _clean(out)
-    except Exception as e:                     # noqa: BLE001 - the model gets the message
-        out = {"error": f"{type(e).__name__}: {e}"}
-        if not isinstance(e, (ValueError, KeyError)):
-            out["trace"] = traceback.format_exc(limit=2)[-400:]
-    text = json.dumps(out, default=str)
+        function = TOOLS[name]["fn"]
+        if getattr(function, "needs_context", False):        # ledger tools and submit_answer (ledger.py)
+            result = function(ws, context, **args)
+        else:
+            result = function(ws, **args)
+        result = _json_safe(result)
+    except Exception as error:                 # noqa: BLE001 - the model gets the message
+        result = {"error": f"{type(error).__name__}: {error}"}
+        if not isinstance(error, (ValueError, KeyError)):
+            result["trace"] = traceback.format_exc(limit=2)[-400:]
+    text = json.dumps(result, default=str)
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + f' ... [truncated {len(text) - MAX_CHARS} chars; narrow the query]'
-    return out, text
+    return result, text
 
 
 def schemas(names=None):
+    """The JSON schemas of the named tools (all tools if None): what the model is offered."""
     return [TOOLS[n]["schema"] for n in (names or TOOLS)]
 
 
@@ -129,9 +152,9 @@ def _win(df, start=None, end=None):
 @tool("get_facts", "All values of one quantity recorded anywhere in the well's documents (daily reports, tour "
       "sheets, contractor workbooks, rig memos), with source, location, time and depth. Conflicting values are "
       "NOT resolved: every candidate is returned. Quantities: " + "; ".join(f"{k} = {v}" for k, v in QUANTITIES.items()),
-      dict(quantity=dict(type="string", enum=list(QUANTITIES)), qualifier=S("substring filter, e.g. '20 in', 'bit 3', 'pump 2', 'narrative'"),
-           start=S(TIME), end=S(TIME), depth_min=N("ft MD"), depth_max=N("ft MD"), source=S("substring filter on source name"),
-           limit=I("max rows (default 40)")), ["quantity"])
+      dict(quantity=dict(type="string", enum=list(QUANTITIES)), qualifier=string_arg("substring filter, e.g. '20 in', 'bit 3', 'pump 2', 'narrative'"),
+           start=string_arg(TIME), end=string_arg(TIME), depth_min=number_arg("ft MD"), depth_max=number_arg("ft MD"), source=string_arg("substring filter on source name"),
+           limit=integer_arg("max rows (default 40)")), ["quantity"])
 def get_facts(ws, quantity, qualifier=None, start=None, end=None, depth_min=None, depth_max=None, source=None, limit=40):
     x = ws.facts.get(quantity, qualifier, start, end, depth_min, depth_max, source, limit=limit)
     rows = x[["id", "value", "unit", "source", "qualifier", "time", "depth", "locator", "raw"]].to_dict("records")
@@ -146,20 +169,20 @@ def get_facts(ws, quantity, qualifier=None, start=None, end=None, depth_min=None
 
 @tool("search_text", "BM25 search over free text: daily-report time logs, rig memos, tour-sheet activity lines, "
       "contractor daily summaries and the end-of-well report. Returns the best chunks (truncated; use read_text for full text).",
-      dict(query=S("keywords"), start=S(TIME), end=S(TIME), source=S("substring filter on source"), k=I("number of hits (default 6)")), ["query"])
+      dict(query=string_arg("keywords"), start=string_arg(TIME), end=string_arg(TIME), source=string_arg("substring filter on source"), k=integer_arg("number of hits (default 6)")), ["query"])
 def search_text(ws, query, start=None, end=None, source=None, k=6):
     hits = ws.text.search(query, k=min(k, 15), t0=start, t1=end, source=source)
     return dict(hits=[dict(id=c.id, score=s, source=c.source, time=c.time, locator=c.locator, text=c.text[:350]) for s, c in hits])
 
 
-@tool("read_text", "Full text of one chunk returned by search_text.", dict(chunk_id=S("e.g. T00123")), ["chunk_id"])
+@tool("read_text", "Full text of one chunk returned by search_text.", dict(chunk_id=string_arg("e.g. T00123")), ["chunk_id"])
 def read_text(ws, chunk_id):
     c = ws.text.get(chunk_id)
     return dict(id=c.id, source=c.source, time=c.time, locator=c.locator, text=c.text[:4000])
 
 
 @tool("list_channels", "Rig time-series feeds and channels available for this well, with time range and % valid.",
-      dict(feed=S("'edr' (main rig record) or 'wits' (LSU mud-logger feed)")))
+      dict(feed=string_arg("'edr' (main rig record) or 'wits' (LSU mud-logger feed)")))
 def list_channels(ws, feed=None):
     out = {}
     for name, df in ws.edr.items():
@@ -172,7 +195,7 @@ def list_channels(ws, feed=None):
 
 @tool("edr_stats", "Summary statistics of one rig channel over a time window, optionally only while on bottom / in slips / "
       "off bottom. Includes the longest run of identical consecutive values (minutes).",
-      dict(channel=S("canonical channel name, see list_channels"), start=S(TIME), end=S(TIME), feed=S("edr (default) or wits"),
+      dict(channel=string_arg("canonical channel name, see list_channels"), start=string_arg(TIME), end=string_arg(TIME), feed=string_arg("edr (default) or wits"),
            condition=dict(type="string", enum=["all", "on_bottom", "off_bottom", "in_slips", "out_of_slips"])), ["channel", "start", "end"])
 def edr_stats(ws, channel, start, end, feed="edr", condition="all"):
     df = _win(_feed(ws, feed), start, end)
@@ -196,8 +219,8 @@ def edr_stats(ws, channel, start, end, feed="edr", condition="all"):
 
 
 @tool("edr_values", "Rig channels resampled (median) on a coarse grid over a window: at most 48 rows.",
-      dict(channels=S("comma-separated channel names"), start=S(TIME), end=S(TIME), every_min=I("grid step in minutes (default auto)"),
-           feed=S("edr (default) or wits")), ["channels", "start", "end"])
+      dict(channels=string_arg("comma-separated channel names"), start=string_arg(TIME), end=string_arg(TIME), every_min=integer_arg("grid step in minutes (default auto)"),
+           feed=string_arg("edr (default) or wits")), ["channels", "start", "end"])
 def edr_values(ws, channels, start, end, every_min=None, feed="edr"):
     df = _win(_feed(ws, feed), start, end)
     cols = [c.strip() for c in channels.split(",") if c.strip()]
@@ -215,7 +238,7 @@ def edr_values(ws, channels, start, end, every_min=None, feed="edr"):
 # ============================================================ data-quality checks
 @tool("check_stuck_channel", "Find stretches where a rig channel repeats exactly while the rig is active (hook load moving): "
       "a frozen sensor or a stuck value.",
-      dict(channel=S("channel"), start=S(TIME), end=S(TIME), feed=S("edr or wits"), min_minutes=I("shortest flat run reported (default 60)")),
+      dict(channel=string_arg("channel"), start=string_arg(TIME), end=string_arg(TIME), feed=string_arg("edr or wits"), min_minutes=integer_arg("shortest flat run reported (default 60)")),
       ["channel", "start", "end"])
 def check_stuck_channel(ws, channel, start, end, feed="edr", min_minutes=60):
     df = _feed(ws, feed)
@@ -244,8 +267,8 @@ def report_activity(ws, start, end):
 
 @tool("check_clock_offset", "Estimate a clock offset. against='reports': rig on-bottom drilling minutes vs the drilling "
       "intervals written in the report time log. against='wits' (LSU only): Pason vs mud-logger WITS feed of the same channel.",
-      dict(start=S(TIME), end=S(TIME), against=dict(type="string", enum=["reports", "wits"]), channel=S("for wits: channel (default hookload_klb)"),
-           max_lag_min=I("search range in minutes (default 240)")), ["start", "end"])
+      dict(start=string_arg(TIME), end=string_arg(TIME), against=dict(type="string", enum=["reports", "wits"]), channel=string_arg("for wits: channel (default hookload_klb)"),
+           max_lag_min=integer_arg("search range in minutes (default 240)")), ["start", "end"])
 def check_clock_offset(ws, start, end, against="reports", channel="hookload_klb", max_lag_min=240):
     if against == "wits":
         _channel(_feed(ws, "wits"), channel, "wits")
@@ -258,7 +281,7 @@ def check_clock_offset(ws, start, end, against="reports", channel="hookload_klb"
 
 @tool("check_depths", "Hole depth consistency: (1) depths written in reports vs the rig hole-depth channel at that time, "
       "(2) jumps or drops in the hole-depth channel that drilling cannot explain.",
-      dict(start=S(TIME), end=S(TIME)), ["start", "end"])
+      dict(start=string_arg(TIME), end=string_arg(TIME)), ["start", "end"])
 def check_depths(ws, start, end):
     rep = ws.facts.get("hole_depth", t0=start, t1=end, limit=500)
     e = _feed(ws, "edr")
@@ -267,7 +290,7 @@ def check_depths(ws, start, end):
 
 
 @tool("check_surveys", "Survey consistency: the same station in different documents must agree, and dogleg severity spikes "
-      "inside one document suggest a typo.", dict(depth_min=N("ft MD"), depth_max=N("ft MD"), dls_limit=N("deg/100 ft (default 8)")))
+      "inside one document suggest a typo.", dict(depth_min=number_arg("ft MD"), depth_max=number_arg("ft MD"), dls_limit=number_arg("deg/100 ft (default 8)")))
 def check_surveys(ws, depth_min=None, depth_max=None, dls_limit=8.0):
     df = ws.facts.df[ws.facts.df.quantity.isin(["survey_inclination", "survey_azimuth"])]
     d = pd.to_numeric(df.depth, errors="coerce")
@@ -280,14 +303,14 @@ def check_surveys(ws, depth_min=None, depth_max=None, dls_limit=8.0):
 
 
 @tool("check_block_weight", "Hook load while in slips (= travelling block + top drive only, a rig constant) per day. "
-      "A trend means hook-load sensor drift.", dict(start=S(TIME), end=S(TIME)), ["start", "end"])
+      "A trend means hook-load sensor drift.", dict(start=string_arg(TIME), end=string_arg(TIME)), ["start", "end"])
 def check_block_weight(ws, start, end):
     return qc.block_weight_trend(_feed(ws, "edr"), start, end)
 
 
 @tool("check_series_continuity", "Isolated outliers in a reported series (one value that disagrees with both neighbours).",
-      dict(quantity=dict(type="string", enum=list(QUANTITIES)), start=S(TIME), end=S(TIME), max_step=N("allowed change between neighbours"),
-           qualifier=S("filter"), source=S("filter")), ["quantity", "max_step"])
+      dict(quantity=dict(type="string", enum=list(QUANTITIES)), start=string_arg(TIME), end=string_arg(TIME), max_step=number_arg("allowed change between neighbours"),
+           qualifier=string_arg("filter"), source=string_arg("filter")), ["quantity", "max_step"])
 def check_series_continuity(ws, quantity, max_step, start=None, end=None, qualifier=None, source=None):
     x = ws.facts.get(quantity, qualifier, start, end, source=source, limit=1000)
     x = x[pd.to_numeric(x.value, errors="coerce").notna()]
@@ -300,8 +323,8 @@ def check_series_continuity(ws, quantity, max_step, start=None, end=None, qualif
 
 @tool("interpret_units", "Read a value whose unit may be missing or wrong, using the physical range of the quantity "
       "(hook load: klb vs lb; torque: kft-lb vs ft-lb; mud weight: ppg vs s.g.). Also converts between units.",
-      dict(kind=dict(type="string", enum=["hook_load", "torque", "mud_weight", "convert"]), value=N("value"), unit=S("unit as written ('' if none)"),
-           to_unit=S("for kind=convert")), ["kind", "value"])
+      dict(kind=dict(type="string", enum=["hook_load", "torque", "mud_weight", "convert"]), value=number_arg("value"), unit=string_arg("unit as written ('' if none)"),
+           to_unit=string_arg("for kind=convert")), ["kind", "value"])
 def interpret_units(ws, kind, value, unit="", to_unit=None):
     if kind == "convert":
         return dict(value=units.convert(value, unit, to_unit), unit=to_unit)
@@ -312,7 +335,7 @@ def interpret_units(ws, kind, value, unit="", to_unit=None):
 
 # ============================================================ physics tools
 @tool("pump_output", "Triplex pump flow from liner, stroke, SPM and efficiency.",
-      dict(liner_in=N("liner ID, in"), stroke_in=N("stroke length, in"), spm=N("strokes/min"), efficiency_pct=N("volumetric efficiency % (default 95)")),
+      dict(liner_in=number_arg("liner ID, in"), stroke_in=number_arg("stroke length, in"), spm=number_arg("strokes/min"), efficiency_pct=number_arg("volumetric efficiency % (default 95)")),
       ["liner_in", "stroke_in", "spm"])
 def pump_output(ws, liner_in, stroke_in, spm, efficiency_pct=95.0):
     return hy.pump_output(liner_in, stroke_in, spm, efficiency_pct)
@@ -320,8 +343,8 @@ def pump_output(ws, liner_in, stroke_in, spm, efficiency_pct=95.0):
 
 @tool("bit_hydraulics", "Bit nozzle hydraulics: TFA from nozzle sizes, pressure drop across the bit, and (if spp_rise_psi is "
       "given) how many plugged nozzles would explain that standpipe-pressure rise.",
-      dict(mud_weight_ppg=N("ppg"), flow_gpm=N("gpm"), nozzles=S("e.g. '3x20, 1x24' (32nds)"), tfa_in2=N("TFA if nozzles unknown"),
-           spp_rise_psi=N("observed SPP rise to explain")), ["mud_weight_ppg", "flow_gpm"])
+      dict(mud_weight_ppg=number_arg("ppg"), flow_gpm=number_arg("gpm"), nozzles=string_arg("e.g. '3x20, 1x24' (32nds)"), tfa_in2=number_arg("TFA if nozzles unknown"),
+           spp_rise_psi=number_arg("observed SPP rise to explain")), ["mud_weight_ppg", "flow_gpm"])
 def bit_hydraulics(ws, mud_weight_ppg, flow_gpm, nozzles=None, tfa_in2=None, spp_rise_psi=None):
     tfa = hy.tfa_from_nozzles(nozzles) if nozzles else tfa_in2
     if not tfa:
@@ -333,7 +356,7 @@ def bit_hydraulics(ws, mud_weight_ppg, flow_gpm, nozzles=None, tfa_in2=None, spp
 
 
 @tool("check_tfa", "Does a reported total flow area match the reported nozzle sizes?",
-      dict(nozzles=S("e.g. '4x12, 4x11'"), tfa_reported=N("in^2")), ["nozzles", "tfa_reported"])
+      dict(nozzles=string_arg("e.g. '4x12, 4x11'"), tfa_reported=number_arg("in^2")), ["nozzles", "tfa_reported"])
 def check_tfa(ws, nozzles, tfa_reported):
     return qc.tfa_consistency(nozzles, tfa_reported)
 
@@ -349,8 +372,8 @@ def _tnd(ws):
       "window. Models: weight_only, single_mu (one friction factor, common practice), fill_only (empty pipe above a float "
       "valve), mu_and_fill, zone_mu_and_fill (cased/open friction + fill). Returns estimates with trip-clustered 95% CIs, "
       "mean residual by state (POOH = pick-up, RIH = slack-off), strong parameter correlations, and physical-plausibility flags.",
-      dict(model=dict(type="string", enum=list(tnd.MODELS)), start=S(TIME), end=S(TIME),
-           mud_weight_ppg=N("override the mud weight (buoyancy) to test a candidate value")), ["model"])
+      dict(model=dict(type="string", enum=list(tnd.MODELS)), start=string_arg(TIME), end=string_arg(TIME),
+           mud_weight_ppg=number_arg("override the mud weight (buoyancy) to test a candidate value")), ["model"])
 def hookload_model(ws, model, start=None, end=None, mud_weight_ppg=None):
     ds = _tnd(ws)
     idx = tnd.select(ds, start, end)
@@ -365,7 +388,7 @@ def hookload_model(ws, model, start=None, end=None, mud_weight_ppg=None):
 @tool("friction_identifiability", "Can a friction factor be determined from the data in this window? mu_open needs (1) at "
       "least one trip whose hook loads are sensitive to it, (2) trips that agree with each other, (3) a physical value "
       "(0-0.6). Also reports the free zone-model fit and the cased/open sensitivity split. Use BEFORE reporting a friction factor.",
-      dict(parameter=dict(type="string", enum=["mu_open", "mu_cased"]), start=S(TIME), end=S(TIME), tolerance=N("acceptable +/- (default 0.1)")),
+      dict(parameter=dict(type="string", enum=["mu_open", "mu_cased"]), start=string_arg(TIME), end=string_arg(TIME), tolerance=number_arg("acceptable +/- (default 0.1)")),
       ["parameter"])
 def friction_identifiability(ws, parameter, start=None, end=None, tolerance=0.1):
     ds = _tnd(ws)
@@ -376,7 +399,7 @@ def friction_identifiability(ws, parameter, start=None, end=None, tolerance=0.1)
 
 
 @tool("friction_by_trip", "Open-hole friction factor fitted trip by trip (weight terms held at the well's global fit). "
-      "sens_klb_per_mu says how strongly each trip constrains mu (small = weak).", dict(start=S(TIME), end=S(TIME)))
+      "sens_klb_per_mu says how strongly each trip constrains mu (small = weak).", dict(start=string_arg(TIME), end=string_arg(TIME)))
 def friction_by_trip(ws, start=None, end=None):
     rows = tnd.track_open_friction(_tnd(ws), start, end)
     return dict(trips=rows, note="se is a lower bound (ignores within-trip correlation)")
@@ -386,7 +409,7 @@ def friction_by_trip(ws, start=None, end=None):
       "weigh less than the string with zero friction, a slack-off cannot weigh more, and no reading can need friction above "
       "0.8. Flags readings outside that envelope (by more than 3 sigma of the well's scatter) and trips that no single "
       "friction value fits. A flagged reading is a sensor, string, fill-state, depth or sticking problem, not friction.",
-      dict(start=S(TIME), end=S(TIME)), ["start", "end"])
+      dict(start=string_arg(TIME), end=string_arg(TIME)), ["start", "end"])
 def check_hookload_physics(ws, start, end):
     ds = _tnd(ws)
     idx = tnd.select(ds, start, end)
@@ -396,7 +419,7 @@ def check_hookload_physics(ws, start, end):
 
 
 @tool("trip_tank_displacement", "Trip-tank gain per foot of pipe run in during a trip in: closed-end (float holding, pipe "
-      "running empty) vs open-end (pipe filling through the bit).", dict(start=S(TIME), end=S(TIME)), ["start", "end"])
+      "running empty) vs open-end (pipe filling through the bit).", dict(start=string_arg(TIME), end=string_arg(TIME)), ["start", "end"])
 def trip_tank_displacement(ws, start, end):
     ds = _tnd(ws)
     od, idn = (5.5, 4.778) if ws.well == "lsu" else (5.0, 4.276)
@@ -411,7 +434,7 @@ _OPS = None
 
 @tool("calculate", "Evaluate arithmetic (+ - * / ** parentheses, abs, min, max, round, sqrt) so that derived numbers "
       "(differences, ratios, unit products) are traceable. Example: '(5113 - 5110) / 93'.",
-      dict(expression=S("arithmetic expression")), ["expression"])
+      dict(expression=string_arg("arithmetic expression")), ["expression"])
 def calculate(ws, expression):
     import ast
     import math

@@ -148,7 +148,10 @@ def fit(ds, model, idx, mw=None):
     y = ds["ev"].hook.values[idx]
     names = MODELS[model]
     x0 = [ds["w_block0"] if n == "W_block" else ds["w_dp_nominal"] if n == "w_dp" else 1.0 if n == "eta" else 0.2 for n in names]
-    resid = lambda x: predict(ds, theta_dict(model, x), idx, mw) - y
+
+    def resid(x):                                  # model minus measured hook load, klb
+        return predict(ds, theta_dict(model, x), idx, mw) - y
+
     res = least_squares(resid, x0, loss="huber", f_scale=HUBER_KLB, x_scale="jac")
     r = res.fun
     J = jacobian(resid, res.x)

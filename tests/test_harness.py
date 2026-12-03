@@ -115,7 +115,10 @@ def test_ledger_evidence_ids_must_exist(ws):
 @pytest.mark.skipif(not (config.CACHE / "tnd_forge.pkl").exists(), reason="run scripts/export_tnd.py")
 def test_identifiability_gate(ws):
     """A friction factor is accepted only after friction_identifiability said 'identifiable'."""
-    fr = lambda ev: submit(quantity="open-hole friction factor mu_open", value=0.35, unit="", explanation="mu is 0.35", evidence=ev)
+
+    def fr(ev):
+        return submit(quantity="open-hole friction factor mu_open", value=0.35, unit="", explanation="mu is 0.35", evidence=ev)
+
     llm = ScriptedLLM([call("get_facts", quantity="mud_weight", qualifier="mud check", start="2020-12-14", end="2020-12-16"), fr("c1"),
                        call("friction_identifiability", parameter="mu_open", start="2020-12-26", end="2020-12-29"), fr("c3"),
                        call("friction_identifiability", parameter="mu_open", start="2020-12-13", end="2020-12-20"), fr("c5")])
@@ -164,7 +167,10 @@ def test_cut_off_critic_reply_keeps_its_decision(ws):
 
 
 def test_budget_forces_an_answer(ws):
-    a = lambda k: call("get_facts", quantity="spp", start=f"2020-12-{k:02d}", end=f"2020-12-{k + 1:02d}")
+
+    def a(k):
+        return call("get_facts", quantity="spp", start=f"2020-12-{k:02d}", end=f"2020-12-{k + 1:02d}")
+
     llm = ScriptedLLM([a(1), a(2), a(3), submit(verdict="abstain", value=None, explanation="Out of budget.", evidence="c1")])
     tr = harness.run(ws, Q, llm, bare(max_steps=4))
     assert tr["steps"] == 4 and tr["stop"] == "answered"

@@ -21,6 +21,7 @@ CSC 7700 individual project (LSU, Fall 2026). The physics (soft-string torque an
 | `results/` | The held-out test-set runs (`test_set/`, FORGE only, gzipped traces), two live demo traces (`demo/`), and the physics-check outcomes on the friction windows |
 | `slides/` | The final deck (`Skeptic_CSC7700_Oghale.pptx` / `.pdf`), built by `build_figures.py` and `build_slides.py` from `results/` |
 | `CODE_TOUR.md` | How one question moves through the code, with file and line references |
+| `DEMO.md` | How to run the demo app, a five-minute walkthrough of saved runs, and what each panel shows |
 | `tests/` | 55 tests (evidence, physics, harness, benchmark, UI); 7 more LSU tests stay local in `tests/private/` |
 
 ## Setup

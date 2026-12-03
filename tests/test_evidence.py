@@ -40,7 +40,10 @@ def test_forge_report_golden_11162020():
     p = next(config.FORGE_FILES["reports"].glob("*11162020*"))
     facts, chunks = forge.parse_report(p)
     fs = FactStore(facts)
-    v = lambda q, qual=None: sorted(fs.get(q, qualifier=qual).value)
+
+    def v(q, qual=None):
+        return sorted(fs.get(q, qualifier=qual).value)
+
     assert v("hole_depth") == [5390.0]
     assert v("casing_shoe_depth", "9.63") == [5113.0]
     assert v("mud_weight", "mud check") == [8.8]
