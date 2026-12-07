@@ -8,7 +8,8 @@ local). Figures come from slides/build_figures.py (run it first).
     .venv/bin/python slides/build_figures.py
     .venv/bin/python slides/build_slides.py      ->  slides/Skeptic_CSC7700_Oghale.pptx
 
-Dark theme with LSU gold; Arial / Arial Narrow so it renders the same on any machine.
+Dark theme with LSU gold; Arial / Arial Narrow so it renders the same on any machine. The cover chart
+is a native PowerPoint chart (right-click, Edit Data), drawn from the FORGE rig log.
 """
 import gzip
 import json
@@ -17,7 +18,9 @@ from collections import Counter
 from pathlib import Path
 
 from pptx import Presentation
+from pptx.chart.data import XyChartData
 from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_MARKER_STYLE
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
@@ -25,6 +28,7 @@ from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from skeptic import config                            # noqa: E402
 from skeptic.agent import harness, tools as T         # noqa: E402
 from skeptic.bench import report                      # noqa: E402
 
@@ -38,7 +42,6 @@ FX, CHIP = rgb("109AAE"), rgb("4B3A78")                            # teal accent
 OK, PART, BAD = rgb("2FA36B"), rgb("C98A00"), rgb("D9483B")         # status chips, always with a word
 OK_TXT, BAD_TXT = rgb("6EE7A8"), rgb("FF8A80")
 HEAD, BODY, MONO = "Arial Narrow", "Arial", "Menlo"
-FOOTER = "VICTORY OGHALE  ·  CSC 7700  ·  LSU  ·  FALL 2026"
 
 
 # =========================================================================== numbers
@@ -210,15 +213,17 @@ def fade(s):
     s._element.append(tr)
 
 
-def slide(kicker, headline):
+def slide(title_text):
+    """A content slide: the background and a plain title."""
     s = prs.slides.add_slide(BLANK)
     background(s)
-    bar(s, 0.7, 0.52, 0.42, 0.045, GOLD)
-    text(s, 1.22, 0.43, 10, 0.3, kicker.upper(), HEAD, 13, True, GOLD, spacing=250)
-    if headline:
-        text(s, 0.7, 0.78, 12.0, 0.8, headline, HEAD, 32, True, WHITE)
-    text(s, 0.7, 7.08, 8, 0.25, FOOTER, HEAD, 10, color=MUTED, spacing=150)
+    text(s, 0.7, 0.45, 12.0, 0.7, title_text, HEAD, 32, True, WHITE)
     return s
+
+
+def heading(s, x, y, w, label, color=GOLD, size=15):
+    """A heading inside a slide (bold, normal case)."""
+    return text(s, x, y, w, 0.35, label, HEAD, size, True, color)
 
 
 def notes(s, msg):
@@ -238,12 +243,66 @@ def stat(s, x, y, w, h, big, label, sub, color=GOLD):
         text(s, x + 0.3, y + 1.52, w - 0.45, 0.5, sub, BODY, 12, color=MUTED)
 
 
+def depth_chart(s, x, y, w, h):
+    """Cover chart: bit depth and hole depth of FORGE 16A over the 72 days, depth downward. A native,
+    editable PowerPoint XY chart (30-minute medians of the 10-second rig log)."""
+    import pandas as pd
+    e = pd.read_parquet(config.CACHE / "forge_edr.parquet", columns=["t", "bit_depth_ft", "hole_depth_ft"])
+    e = e.set_index("t").resample("30min").median().dropna()
+    days = (e.index - e.index[0]).total_seconds() / 86400
+    hole = e.hole_depth_ft.cummax()
+    data = XyChartData()
+    bit = data.add_series("Bit depth")
+    for d, v in zip(days, e.bit_depth_ft):
+        bit.add_data_point(round(d, 2), round(v))
+    hole_series = data.add_series("Hole depth")
+    changed = hole.diff().fillna(1).to_numpy() > 1          # keep only the points where the hole got deeper
+    changed[-1] = True
+    for d, v in zip(days[changed], hole[changed]):
+        hole_series.add_data_point(round(d, 2), round(v))
+    chart = s.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER_LINES_NO_MARKERS, Inches(x), Inches(y), Inches(w), Inches(h),
+                               data).chart
+    chart.font.name, chart.font.size, chart.font.color.rgb = BODY, Pt(11), MUTED
+    for series, color, width in zip(chart.plots[0].series, (rgb("7B61D6"), GOLD), (0.75, 2.5)):
+        series.smooth = False
+        series.marker.style = XL_MARKER_STYLE.NONE
+        series.format.line.color.rgb, series.format.line.width = color, Pt(width)
+    days_axis, depth_axis = chart.category_axis, chart.value_axis
+    depth_axis.reverse_order = True                         # depth downward, so the days axis sits on top
+    depth_axis.minimum_scale, depth_axis.maximum_scale, depth_axis.major_unit = 0, 12000, 2000
+    days_axis.minimum_scale, days_axis.maximum_scale, days_axis.major_unit = 0, 75, 15
+    for axis, label in ((days_axis, "Days"), (depth_axis, "Depth (ft)")):
+        axis.has_major_gridlines = False
+        axis.format.line.color.rgb = EDGE
+        axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked = "#,##0", False
+        axis.has_title = True
+        axis.axis_title.text_frame.text = label
+        run = axis.axis_title.text_frame.paragraphs[0].runs[0]
+        run.font.size, run.font.bold, run.font.color.rgb, run.font.name = Pt(11), False, MUTED, BODY
+    chart.has_legend = True
+    chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.BOTTOM, False
+    chart.legend.font.color.rgb, chart.legend.font.size = TEXT, Pt(11)
+    # transparent chart and plot area, no border: <c:spPr> goes after <c:chart> / at the end of <c:plotArea>
+    chart_space = chart._chartSpace
+    for parent, after in ((chart_space, chart_space.find(qn("c:chart"))), (chart_space.chart.plotArea, None)):
+        sp = parent.makeelement(qn("c:spPr"), {})
+        sp.append(sp.makeelement(qn("a:noFill"), {}))
+        line = sp.makeelement(qn("a:ln"), {})
+        line.append(line.makeelement(qn("a:noFill"), {}))
+        sp.append(line)
+        if after is not None:
+            after.addnext(sp)
+        else:
+            parent.append(sp)
+    return chart
+
+
 # =========================================================================== slides
 def title(N):
     s = prs.slides.add_slide(BLANK)
     background(s)
-    picture(s, "depth_art.png", 6.55, 0.15, h=7.2)
-    text(s, 0.7, 0.8, 7, 0.3, "CSC 7700 · AI & LLM DEVELOPMENT · FINAL REPORT", HEAD, 13, True, GOLD, spacing=250)
+    depth_chart(s, 6.7, 0.45, 6.3, 6.6)
+    text(s, 0.7, 0.8, 6, 0.35, "CSC 7700 Final Project  ·  Fall 2026", BODY, 14, color=MUTED)
     glow(text(s, 0.62, 1.35, 6.5, 1.6, "SKEPTIC", HEAD, 100, True, WHITE, spacing=300))
     text(s, 0.7, 3.05, 5.7, 1.5, "A falsification-first LLM agent that checks drilling records against physics, "
          "and abstains when the data cannot decide", BODY, 22, color=TEXT, space=4)
@@ -251,18 +310,16 @@ def title(N):
     text(s, 0.7, 4.98, 6, 0.45, "Victory Oghale", HEAD, 26, True, WHITE)
     text(s, 0.7, 5.48, 6, 0.35, "MS, Petroleum Engineering  ·  Louisiana State University", BODY, 16, color=MUTED)
     text(s, 0.7, 5.95, 6, 0.35, [[("Code  ", False, MUTED), (REPO, True, GOLD, True)]], BODY, 16, link="https://" + REPO)
-    text(s, 6.9, 7.05, 6.1, 0.3, "FORGE 16A rig log, 72 days: hole depth (gold) and every bit trip (violet)",
-         BODY, 10, color=MUTED, align=PP_ALIGN.RIGHT)
     notes(s, "Skeptic is an LLM agent for drilling records. It treats every answer as a hypothesis to refute, uses physics "
-             "to decide between conflicting sources, and is allowed to say the data cannot decide. The picture is the real "
-             "rig log of the public well used for the test set.")
+             "to decide between conflicting sources, and is allowed to say the data cannot decide. The chart is the real "
+             "rig log of the public well used for the test set: hole depth and every bit trip over 72 days.")
 
 
 def bluf(N):
     t, p = N["t"], N["pair"]
-    s = slide("Bottom line up front", None)
-    panel(s, 0.7, 0.95, 11.95, 1.95, line=GOLD, weight=1.25)
-    text(s, 1.0, 1.12, 11.4, 1.7, [[
+    s = slide("Bottom Line Up Front")
+    panel(s, 0.7, 1.3, 11.95, 1.95, line=GOLD, weight=1.25)
+    text(s, 1.0, 1.47, 11.4, 1.7, [[
         ("Goal  ", True, GOLD), ("An LLM agent that answers questions about drilling records only as far as the evidence supports, "
                                  "and says so when the data cannot decide.   ", False),
         ("Method  ", True, GOLD), (f"A hand-written agent harness with {N['n_tools']} tools (parsers, data checks, torque-and-drag "
@@ -272,8 +329,8 @@ def bluf(N):
                                    f"{t.loc['react', 'accuracy']:.2f}), but confidently wrong half as often "
                                    f"({pct(t.loc['skeptic', 'confident_wrong'])} vs {pct(t.loc['react', 'confident_wrong'])}, "
                                    f"p = {p['confident_wrong']['p']:.3f}).", False)]], BODY, 17, space=0)
-    panel(s, 0.7, 3.15, 7.05, 3.75)
-    text(s, 1.0, 3.3, 6.5, 0.3, "PRIOR WORK", HEAD, 13, True, GOLD, spacing=200)
+    panel(s, 0.7, 3.45, 7.05, 3.6)
+    heading(s, 1.0, 3.58, 6.5, "Prior work")
     rows = [("RAG", "Lewis et al., NeurIPS 2020", "grounds answers in retrieved text; never checks the number"),
             ("ReAct", "Yao et al., ICLR 2023", "reasons and calls tools; no rule for conflicting sources (my baseline)"),
             ("Reflexion · Debate", "Shinn et al. 2023 · Du et al. 2024", "a model critiques a model; no outside referee"),
@@ -281,11 +338,11 @@ def bluf(N):
             ("Selective prediction", "Geifman & El-Yaniv, NeurIPS 2017", "abstain when unsure; risk-coverage curves"),
             ("Torque and drag", "Johancsik et al., JPT 1984", "hook-load physics; never asks whether friction is knowable")]
     for i, (name, cite, gap) in enumerate(rows):
-        text(s, 1.0, 3.72 + i * 0.52, 6.6, 0.5, [[(name + "  ", True, WHITE), (cite, False, MUTED)], [(gap, False, TEXT)]],
+        text(s, 1.0, 3.98 + i * 0.5, 6.6, 0.5, [[(name + "  ", True, WHITE), (cite, False, MUTED)], [(gap, False, TEXT)]],
              BODY, 12, space=1)
-    panel(s, 8.0, 3.15, 4.65, 3.75)
-    text(s, 8.3, 3.3, 4.2, 0.3, "WHY IT MATTERS", HEAD, 13, True, GOLD, spacing=200)
-    text(s, 8.3, 3.72, 4.15, 3.1, [
+    panel(s, 8.0, 3.45, 4.65, 3.6)
+    heading(s, 8.3, 3.58, 4.2, "Why it matters")
+    text(s, 8.3, 3.98, 4.15, 3.0, [
         [("Friction and record errors set the limits ", True, WHITE), ("for running casing, overpull margins and stuck-pipe calls.", False)],
         [("A confident wrong number is worse than \"I can't tell\": ", True, WHITE), ("it gets acted on.", False)],
         [("If it works, ", True, WHITE), ("engineers review only what the agent flags or declines, and can trust its "
@@ -304,29 +361,27 @@ def bluf(N):
              "directional wells, JPT 36(6).")
 
 
-def card(s, x, y, w, h, head, lines, color=EDGE, mod=None, size=11):
-    """Diagram box: bold heading, body lines, optional module path at the bottom."""
+def card(s, x, y, w, h, head, lines, color=EDGE, size=11):
+    """Diagram box: bold heading and body lines."""
     panel(s, x, y, w, h, line=color, weight=1.25)
     text(s, x + 0.14, y + 0.1, w - 0.26, h - 0.2, [[(head, True, WHITE)]] + [[(ln, False, TEXT)] for ln in lines],
          BODY, size, space=2)
-    if mod:
-        text(s, x + 0.14, y + h - 0.3, w - 0.2, 0.25, mod, MONO, 8, color=MUTED)
 
 
 def diagram(N):
     g, L = N["groups"], N["limits"]
-    s = slide("Technical approach", "From raw rig data to an answer that survived refutation")
-    for x, w, name, color in ((0.6, 2.3, "DATA", FX), (3.2, 2.55, "EVIDENCE LAYER", FX), (6.05, 3.25, "AGENT LOOP", GOLD),
-                              (9.6, 3.1, "GATES", GOLD)):
-        text(s, x, 1.68, w, 0.3, name, HEAD, 12, True, color, spacing=200)
+    s = slide("Technical Approach")
+    for x, w, name, color in ((0.6, 2.3, "Data", FX), (3.2, 2.55, "Evidence layer", FX), (6.05, 3.25, "Agent loop", GOLD),
+                              (9.6, 3.1, "Gates", GOLD)):
+        heading(s, x, 1.62, w, name, color, 14)
     card(s, 0.6, 2.05, 2.3, 2.05, "FORGE 16A (public)", ["10-s rig log: 608,676 rows, 20 channels", "124 daily-report files",
-                                                          "definitive survey"], FX, "evidence/forge.py")
+                                                          "definitive survey"], FX)
     card(s, 0.6, 4.25, 2.3, 1.45, "LSU H-001 (private)", ["Pason log, tour sheets, contractor workbook, EOW; stays local"],
-         EDGE, "evidence/lsu.py")
-    card(s, 3.2, 2.05, 2.55, 1.15, "Fact store", ["3,575 facts, 26 quantities; source and line on every value"], FX, "evidence/store.py")
-    card(s, 3.2, 3.32, 2.55, 1.0, "BM25 text index", ["333 report chunks, hand-written"], FX, "evidence/text.py")
-    card(s, 3.2, 4.44, 2.55, 1.26, "Torque-and-drag export", ["2,620 trip events x 550 elements of 20 ft"], FX, "scripts/export_tnd.py")
-    card(s, 6.05, 2.05, 3.25, 1.0, "LLM: Claude Haiku 5.5", ["OpenRouter, OpenAI-format function calls"], GOLD, "agent/llm.py")
+         EDGE)
+    card(s, 3.2, 2.05, 2.55, 1.15, "Fact store", ["3,575 facts, 26 quantities; source and line on every value"], FX)
+    card(s, 3.2, 3.32, 2.55, 1.0, "BM25 text index", ["333 report chunks, hand-written"], FX)
+    card(s, 3.2, 4.44, 2.55, 1.26, "Torque-and-drag export", ["2,620 trip events x 550 elements of 20 ft"], FX)
+    card(s, 6.05, 2.05, 3.25, 1.0, "LLM: Claude Haiku 5.5", ["OpenRouter, OpenAI-format function calls"], GOLD)
     text(s, 10.3, 1.7, 2.45, 0.3, "failed gate: reason goes back", BODY, 10, color=BAD_TXT, align=PP_ALIGN.RIGHT)
     panel(s, 6.05, 3.4, 3.25, 2.3, line=GOLD, weight=1.25)
     text(s, 6.19, 3.5, 3.0, 0.9, [[("Tool registry", True, WHITE)], [("schema-checked arguments, errors returned as text, "
@@ -334,7 +389,6 @@ def diagram(N):
     for i, (lab, n) in enumerate((("Evidence", g["evidence"]), ("Checks", g["checks"]), ("Physics", g["physics"]), ("Ledger", g["ledger"]))):
         chip(s, 6.2 + (i % 2) * 1.5, 4.42 + (i // 2) * 0.38, 1.4, f"{lab}  {n}", CHIP, 11)
     text(s, 6.19, 5.2, 3.0, 0.25, f"budgets: {L.max_steps} steps · ${L.max_cost_usd:.0f} · repeat limit {L.max_repeats}", BODY, 10, color=MUTED)
-    text(s, 6.19, 5.43, 3.0, 0.25, "agent/harness.py · agent/tools.py", MONO, 8, color=MUTED)
     arrow(s, 7.45, 3.05, 7.45, 3.4, GOLD)
     arrow(s, 7.9, 3.4, 7.9, 3.05, GOLD)
     gates = ["Cited evidence ids exist", "Every number appears in a tool result", "Two rival hypotheses, tested",
@@ -343,7 +397,6 @@ def diagram(N):
     text(s, 9.75, 2.13, 2.9, 0.3, "submit_answer must pass", MONO, 9, color=GOLD)
     for i, gate in enumerate(gates):
         text(s, 9.75, 2.42 + i * 0.35, 2.9, 0.4, [[(f"{i + 1}  ", True, GOLD), (gate, False, TEXT)]], BODY, 11)
-    text(s, 9.75, 4.52, 2.9, 0.25, "agent/verify.py · ledger.py · guard.py", MONO, 8, color=MUTED)
     panel(s, 9.6, 5.0, 3.1, 0.7, line=GOLD, fill=rgb("2A1D45"), weight=1.25)
     text(s, 9.75, 5.08, 2.85, 0.6, [[("Answer  ", True, GOLD), ("verdict, value, confidence, cited evidence, or abstain", False)]], BODY, 11)
     arrow(s, 2.9, 3.0, 3.2, 3.0, FX)
@@ -353,16 +406,14 @@ def diagram(N):
     arrow(s, 9.6, 2.8, 9.3, 2.8, BAD)
     arrow(s, 11.15, 4.8, 11.15, 5.0, GOLD)
     panel(s, 0.6, 6.0, 12.1, 0.85)
-    text(s, 0.8, 6.08, 1.7, 0.3, "EVALUATION", HEAD, 12, True, FX, spacing=200)
+    heading(s, 0.8, 6.08, 1.7, "Evaluation", FX, 14)
     steps = ["plant a fault in a copy", "oracle: the fault is findable", "Skeptic · ReAct · fixed",
              "deterministic answer key", "paired bootstrap, sign-flip"]
-    mods = ["bench/inject.py", "bench/build.py", "bench/run.py", "bench/score.py", "bench/report.py"]
-    for i, (st, mod) in enumerate(zip(steps, mods)):
+    for i, st in enumerate(steps):
         x = 0.8 + i * 2.4
-        text(s, x, 6.36, 2.2, 0.3, st, BODY, 11, color=TEXT)
-        text(s, x, 6.6, 2.2, 0.22, mod, MONO, 8, color=MUTED)
+        text(s, x, 6.45, 2.2, 0.3, st, BODY, 11, color=TEXT)
         if i:
-            arrow(s, x - 0.22, 6.47, x - 0.06, 6.47, MUTED, 1.5)
+            arrow(s, x - 0.22, 6.56, x - 0.06, 6.56, MUTED, 1.5)
     fade(s)
     notes(s, "Data on the left: the public FORGE well (10-second rig log, daily reports, survey) and the private LSU well, "
              "which stays on my laptop. Parsers turn it into a fact store where every value keeps its source, a hand-written "
@@ -372,7 +423,7 @@ def diagram(N):
 
 
 def methods_physics(N):
-    s = slide("Methods · evidence and physics", "Physics is the referee between sources")
+    s = slide("Methods: Evidence and Physics")
     blocks = [("Provenance, not merging", "Every value keeps its source and line. Conflicting values all come back; the agent "
                                           "has to decide which is right."),
               ("Checks judged by rig physics", "A flat bit depth in slips is normal; a flat hole depth while drilling is a frozen "
@@ -397,7 +448,7 @@ def methods_physics(N):
 
 
 def methods_gates(N):
-    s = slide("Methods · six gates", "Every answer has to survive an attempt to refute it")
+    s = slide("Methods: Six Gates")
     gates = [("Evidence ids", "cited tool calls must exist"), ("Number verifier", "every number must appear in a tool result"),
              ("Hypothesis ledger", "two rival explanations, tested, before concluding"),
              ("Identifiability", "no friction factor unless the tool says it is determined"),
@@ -409,7 +460,7 @@ def methods_gates(N):
         text(s, 0.7, y + 0.12, 0.5, 0.35, str(i + 1), HEAD, 17, True, GOLD, align=PP_ALIGN.CENTER)
         text(s, 1.4, y + 0.02, 4.6, 0.7, [[(name, True, WHITE)], [(what, False, TEXT)]], BODY, 13, space=1)
     panel(s, 6.3, 1.75, 6.4, 5.1, line=GOLD, weight=1.25)
-    text(s, 6.55, 1.9, 6.0, 0.3, "A REAL RUN · FRICTION, DEEP TRIPS 13-20 DEC 2020", HEAD, 12, True, GOLD, spacing=150)
+    heading(s, 6.55, 1.88, 6.0, "A real run: friction on the deep trips, 13-20 Dec 2020")
     steps = [("c1", "friction_identifiability", "identifiable", None),
              ("c2", "friction_by_trip", "6 trips; the 5 deep pull-outs: 0.317 to 0.375", None),
              ("c3", "check_hookload_physics", "0 of 335 readings outside the envelope", None),
@@ -436,7 +487,7 @@ def methods_gates(N):
 
 def methods_eval(N):
     sl = N["slices"]
-    s = slide("Methods · evaluation", "Faults planted in real data, so every answer is known")
+    s = slide("Methods: Evaluation")
     steps = ["Take a real FORGE window", "Plant one fault (10 kinds)", "Oracle: the fault is findable, the control passes",
              "Question + answer key"]
     for i, st in enumerate(steps):
@@ -452,7 +503,7 @@ def methods_eval(N):
         stat(s, 0.7 + i * 2.55, 3.1, 2.4, 2.35, str(n), lab, None, color)
         text(s, 1.0 + i * 2.55, 4.6, 2.0, 0.8, sub, BODY, 10, color=MUTED)
     panel(s, 8.5, 3.1, 4.2, 3.75)
-    text(s, 8.75, 3.25, 3.8, 0.3, "HOW IT WAS KEPT HONEST", HEAD, 12, True, GOLD, spacing=150)
+    heading(s, 8.75, 3.23, 3.8, "How it was kept honest")
     text(s, 8.75, 3.65, 3.8, 3.2, [
         [("Development set ", True, WHITE), (f"{N['n_dev_forge'] + N['n_dev_lsu']} tasks used while building ({N['n_dev_lsu']} private LSU).", False)],
         [("Held-out test set ", True, WHITE), (f"{N['n_test']} tasks from other days, hashed and frozen with 4 written predictions before any run.", False)],
@@ -469,7 +520,7 @@ def methods_eval(N):
 
 def methods_challenges(N):
     c, wf, fam, dev = N["critic"], N["without_flawed"], N["fam"], N["dev_acc"]
-    s = slide("Methods · challenges", "What broke, and what I did about it")
+    s = slide("Methods: Challenges")
     rows = [
         (f"Skeptic lost to ReAct while building ({dev['skeptic']:.2f} vs {dev['react']:.2f})",
          "Failure analysis: most losses were plumbing (cut-off arguments, runs with no answer), tool bugs, one wrong key. "
@@ -486,8 +537,8 @@ def methods_challenges(N):
         ("Open audits: find anything wrong in a whole day", f"Not solved: Skeptic {fam.loc['audit', 'skeptic']:.2f}, ReAct "
                                                             f"{fam.loc['audit', 'react']:.2f}, fixed pipeline {fam.loc['audit', 'fixed']:.2f}.",
          "OPEN", BAD)]
-    text(s, 0.95, 1.72, 4.5, 0.3, "PROBLEM", HEAD, 12, True, GOLD, spacing=150)
-    text(s, 5.75, 1.72, 5.0, 0.3, "WHAT I DID", HEAD, 12, True, GOLD, spacing=150)
+    heading(s, 0.95, 1.65, 4.5, "Problem")
+    heading(s, 5.75, 1.65, 5.0, "What I did")
     for i, (prob, fix, status, color) in enumerate(rows):
         y = 2.05 + i * 0.8
         panel(s, 0.7, y, 12.0, 0.72)
@@ -504,7 +555,7 @@ def methods_challenges(N):
 
 def results_main(N):
     t, p, sure = N["t"], N["pair"], N["sure"]
-    s = slide(f"Results · held-out test, {N['n_test']} tasks x 3 runs", "Same accuracy. Half the confident errors.")
+    s = slide(f"Results: Held-Out Test ({N['n_test']} tasks × 3 runs)")
     cw = p["confident_wrong"]
     stat(s, 0.7, 1.85, 3.85, 2.1, f"{t.loc['skeptic', 'accuracy']:.2f} vs {t.loc['react', 'accuracy']:.2f}",
          "Accuracy, Skeptic vs ReAct", f"p = {p['correct']['p']:.2f}: a tie", MUTED)
@@ -515,7 +566,7 @@ def results_main(N):
     panel(s, 0.7, 4.2, 8.0, 2.65)
     picture(s, "headline.png", 0.95, 4.35, w=7.5)
     panel(s, 8.95, 4.2, 3.7, 2.65)
-    text(s, 9.2, 4.35, 3.3, 0.3, "THE PRICE", HEAD, 12, True, GOLD, spacing=150)
+    heading(s, 9.2, 4.33, 3.3, "The price")
     text(s, 9.2, 4.75, 3.3, 2.0, [
         [("Abstains more: ", True, WHITE), (f"{pct(t.loc['skeptic', 'abstain'])} vs {pct(t.loc['react', 'abstain'])}", False)],
         [("Costs more: ", True, WHITE), (f"${t.loc['skeptic', 'usd_per_task']:.3f} vs ${t.loc['react', 'usd_per_task']:.3f} per task "
@@ -533,14 +584,14 @@ def results_main(N):
 
 def results_more(N):
     t, p = N["t"], N["pair"]
-    s = slide("Results · what stands out", "Confidence you can act on, and an instructive failure")
+    s = slide("Results: Confidence and Predictions")
     panel(s, 0.7, 1.85, 6.9, 5.0)
     picture(s, "risk_coverage.png", 0.85, 2.0, w=6.6)
     text(s, 0.95, 6.15, 6.5, 0.6, [[("Lower is better. ", True, WHITE), (f"Area under the curve {t.loc['skeptic', 'aurc']:.3f} vs "
                                     f"{t.loc['react', 'aurc']:.3f} (95% CI of the difference −0.19 to −0.04). Skeptic's curve "
                                     "stops early because it abstains on the rest.", False)]], BODY, 11)
     panel(s, 7.85, 1.85, 4.85, 3.05)
-    text(s, 8.1, 2.0, 4.4, 0.3, "PREDICTIONS WRITTEN BEFORE THE RUN", HEAD, 12, True, GOLD, spacing=150)
+    heading(s, 8.1, 1.98, 4.4, "Predictions written before the run")
     preds = [("Fewer false alarms than ReAct", f"{pct(t.loc['skeptic', 'false_alarm'])} vs {pct(t.loc['react', 'false_alarm'])}, "
                                                "not significant", "HELD", OK),
              ("Better on answer-or-abstain", f"{t.loc['skeptic', 'acc_identify']:.2f} vs {t.loc['react', 'acc_identify']:.2f}", "FAILED", BAD),
@@ -563,19 +614,19 @@ def results_more(N):
 
 def conclusion(N):
     t = N["t"]
-    s = slide("Conclusion", "Tools carry accuracy. Refutation makes confidence trustworthy.")
-    cols = [("KEY TAKEAWAYS", GOLD, [
+    s = slide("Conclusion")
+    cols = [("Key takeaways", GOLD, [
                 ("Accuracy comes from the tools:", f" Skeptic, ReAct and a script with no LLM all score "
                                                    f"{t.accuracy.min():.2f}-{t.accuracy.max():.2f}."),
                 ("Trying to refute the answer", f" halves confident errors ({pct(t.loc['skeptic', 'confident_wrong'])} vs "
                                                 f"{pct(t.loc['react', 'confident_wrong'])}) at the price of more \"I can't tell\"."),
                 ("Physics catches what text cannot:", " a trip lighter than a frictionless string is a record problem, not friction.")]),
-            ("LIMITATIONS", BAD_TXT, [
+            ("Limitations", BAD_TXT, [
                 ("One model, one public test well:", " Claude Haiku 5.5 on FORGE 16A; LSU results stay private."),
                 ("Secondary finding:", " confident-wrong was defined before the run, not one of the 4 predictions."),
                 ("Two flaws found after the run", " (clock placeholder, cut-off critic replies), both disclosed."),
                 ("Open audits stay hard:", f" Skeptic {N['fam'].loc['audit', 'skeptic']:.2f}.")]),
-            ("FUTURE WORK", FX, [
+            ("Future work", FX, [
                 ("Score the post-test fixes", " (physics data check, critic) on a new held-out set."),
                 ("More wells and models;", " calibrate confidence on validation data."),
                 ("Standpipe-pressure questions", " from the original proposal."),
@@ -585,10 +636,9 @@ def conclusion(N):
         x = 0.7 + i * 4.05
         panel(s, x, 1.85, 3.85, 4.35)
         bar(s, x + 0.2, 1.85, 3.45, 0.06, color)
-        text(s, x + 0.25, 2.05, 3.4, 0.3, name, HEAD, 13, True, color, spacing=200)
+        heading(s, x + 0.25, 2.03, 3.4, name, color)
         text(s, x + 0.25, 2.5, 3.4, 3.6, [[(a, True, WHITE), (b, False)] for a, b in items], BODY, 14, space=12)
-    text(s, 0.7, 6.42, 12, 0.4, [[("Code  ", False, MUTED), (REPO, True, GOLD, True), ("      Live demo  ", False, MUTED),
-                                  ("streamlit run app.py", True, WHITE), ("      Data  ", False, MUTED),
+    text(s, 0.7, 6.42, 12, 0.4, [[("Code  ", False, MUTED), (REPO, True, GOLD, True), ("      Data  ", False, MUTED),
                                   ("Utah FORGE 16A(78)-32, DOI 10.15121/1776602, CC BY 4.0", False, TEXT)]], BODY, 12,
          link="https://" + REPO)
     fade(s)
@@ -604,7 +654,7 @@ if __name__ == "__main__":
         f(N)
     for i, s in enumerate(prs.slides):
         if i:
-            text(s, 11.7, 7.08, 0.95, 0.25, f"{i + 1} / {len(prs.slides)}", HEAD, 10, color=MUTED, align=PP_ALIGN.RIGHT)
+            text(s, 11.7, 7.08, 0.95, 0.25, str(i + 1), HEAD, 10, color=MUTED, align=PP_ALIGN.RIGHT)
     fade(prs.slides[0])
     prs.save(OUT)
     print("wrote", OUT, len(prs.slides), "slides")

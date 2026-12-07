@@ -85,22 +85,6 @@ def headline(df):
     plt.close(fig)
 
 
-def depth_art():
-    """Title-slide art from the real FORGE 16A rig log: bit depth (every trip in and out) and hole depth over the
-    72 days, depth downward. No axes: it is a picture of the data, captioned on the slide."""
-    import pandas as pd
-    e = pd.read_parquet(config.CACHE / "forge_edr.parquet", columns=["t", "bit_depth_ft", "hole_depth_ft"])
-    e = e.set_index("t").resample("5min").median().dropna()
-    fig, ax = plt.subplots(figsize=(7.0, 7.5))
-    ax.plot(e.index, e.bit_depth_ft, color="#8F6CF0", lw=0.45, alpha=0.55)
-    for lw, a in ((9, 0.06), (5, 0.12), (2.2, 0.9)):                 # soft glow under the hole-depth line
-        ax.plot(e.index, e.hole_depth_ft.cummax(), color=GOLD, lw=lw, alpha=a, solid_capstyle="round")
-    ax.invert_yaxis()
-    ax.axis("off")
-    fig.savefig(OUT / "depth_art.png", pad_inches=0)
-    plt.close(fig)
-
-
 def physics_check():
     """FORGE pick-ups against the friction envelope: a deep trip out that friction explains, and the 27-28 Dec
     logging trips, one of which weighs less than the frictionless string."""
@@ -163,8 +147,6 @@ if __name__ == "__main__":
     df = test_rows()
     risk_coverage(df)
     headline(df)
-    if (config.CACHE / "forge_edr.parquet").exists():
-        depth_art()
     if (config.CACHE / "tnd_forge.pkl").exists():
         physics_check()
         friction_windows()
