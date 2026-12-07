@@ -411,7 +411,7 @@ def methods_gates(N):
     panel(s, 6.3, 1.75, 6.4, 5.1, line=GOLD, weight=1.25)
     text(s, 6.55, 1.9, 6.0, 0.3, "A REAL RUN · FRICTION, DEEP TRIPS 13-20 DEC 2020", HEAD, 12, True, GOLD, spacing=150)
     steps = [("c1", "friction_identifiability", "identifiable", None),
-             ("c2", "friction_by_trip", "5 trips: 0.317, 0.332, 0.348, 0.355, 0.375", None),
+             ("c2", "friction_by_trip", "6 trips; the 5 deep pull-outs: 0.317 to 0.375", None),
              ("c3", "check_hookload_physics", "0 of 335 readings outside the envelope", None),
              ("", "submit_answer", "REJECTED: \"52\" appears in no tool result; no rival hypotheses", "bad"),
              ("", "add_hypothesis", "H1 friction ≈ 0.35 · H2 sensor or string errors, refuted by c3", None),
